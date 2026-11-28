@@ -4,8 +4,10 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { marked } from "marked";
 import { Paperclip, UploadCloud, X } from "lucide-react";
+import { Link } from "react-router-dom";
 import { extractPdfTextParts } from "@/lib/pdf-extract";
 import { pdfPartName } from "@/lib/pdf-parts";
+import { recordLoadedFiles } from "@/lib/loaded-files";
 
 // Configure marked with tables enabled
 marked.setOptions({
@@ -416,6 +418,12 @@ const Index = () => {
     const userInput = inputValue.trim();
     const files = attachments.map(({ name, content, size }) => ({ name, content, size }));
 
+    // the attached files are now loaded into the conversation: remember
+    // their metadata for the Knowledge page
+    if (files.length > 0) {
+      recordLoadedFiles(files.map(({ name, size }) => ({ name, size })));
+    }
+
     // Build conversation history from existing messages (before adding current user message)
     const history = buildHistory();
 
@@ -488,7 +496,11 @@ const Index = () => {
           </Button>
         </div>
         <h1 className="flex-1 text-center text-xl font-semibold text-foreground">TruChat</h1>
-        <div className="w-[120px]"></div>
+        <div className="flex w-[120px] items-center justify-end">
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/knowledge">Knowledge</Link>
+          </Button>
+        </div>
       </header>
 
       {/* Messages Area */}
@@ -595,6 +607,9 @@ const Index = () => {
             className="flex gap-2"
           >
             {/* Hidden file input used by the paperclip button */}
+            <label htmlFor="chat-file-input" className="sr-only">
+              Attach text or PDF files
+            </label>
             <input
               ref={fileInputRef}
               id="chat-file-input"
@@ -604,7 +619,6 @@ const Index = () => {
               accept={ACCEPT_ATTRIBUTE}
               className="hidden"
               onChange={handleFileInputChange}
-              aria-label="Attach text or PDF files"
             />
             <Button
               type="button"
@@ -617,11 +631,13 @@ const Index = () => {
             >
               <Paperclip className="h-4 w-4" />
             </Button>
+            <label htmlFor="chat-message-input" className="sr-only">
+              Message
+            </label>
             <Input
               type="text"
               id="chat-message-input"
               name="chat-message-input"
-              aria-label="Message"
               placeholder="Type your message..."
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
