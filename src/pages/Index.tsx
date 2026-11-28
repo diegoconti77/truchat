@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { marked } from "marked";
 import { Paperclip, UploadCloud, X } from "lucide-react";
+import { extractPdfText } from "@/lib/pdf-extract";
 
 // Configure marked with tables enabled
 marked.setOptions({
@@ -30,9 +31,9 @@ interface Message {
   files?: AttachedFile[];
 }
 
-// Upload limits and supported file types: text-based files whose content
+// Upload limits and supported file types: text files and PDFs whose content
 // can be added to the conversation as context for the assistant
-const MAX_FILE_BYTES = 512 * 1024;
+const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MB per file
 const MAX_FILES_PER_MESSAGE = 5;
 const TEXT_MIME_PREFIX = "text/";
 const TEXT_MIME_TYPES = [
@@ -53,11 +54,21 @@ const TEXT_EXTENSIONS = [
   ".sh", ".bash", ".sql", ".java", ".c", ".h", ".cpp", ".hpp", ".rb",
   ".go", ".rs", ".php", ".r", ".tex", ".srt", ".vtt", ".svg",
 ];
+// PDF files: their text is extracted in the browser (see lib/pdf-extract)
+// and attached to the message like any other text file
+const PDF_MIME_TYPES = ["application/pdf"];
+const PDF_EXTENSIONS = [".pdf"];
 const ACCEPT_ATTRIBUTE = [
   "text/*",
   ...TEXT_MIME_TYPES,
   ...TEXT_EXTENSIONS,
+  ...PDF_MIME_TYPES,
+  ...PDF_EXTENSIONS,
 ].join(",");
+
+const isPdfFile = (file: File): boolean =>
+  PDF_MIME_TYPES.includes(file.type) ||
+  PDF_EXTENSIONS.some((ext) => file.name.toLowerCase().endsWith(ext));
 
 const isTextFile = (file: File): boolean => {
   if (file.type.startsWith(TEXT_MIME_PREFIX)) return true;
@@ -155,12 +166,21 @@ const Index = () => {
         );
         continue;
       }
-      if (!isTextFile(file)) {
-        toast.error(`"${file.name}" is not a supported text file.`);
+      const isPdf = isPdfFile(file);
+      if (!isPdf && !isTextFile(file)) {
+        toast.error(`"${file.name}" is not a supported text or PDF file.`);
         continue;
       }
       try {
-        const content = await readFileContent(file);
+        const content = isPdf
+          ? await extractPdfText(file)
+          : await readFileContent(file);
+        if (isPdf && !content.trim()) {
+          toast.error(
+            `"${file.name}" has no extractable text (scanned/image-only PDFs are not supported).`
+          );
+          continue;
+        }
         accepted.push({
           id: ++attachmentIdRef.current,
           name: file.name,
@@ -168,7 +188,11 @@ const Index = () => {
           size: file.size,
         });
       } catch {
-        toast.error(`"${file.name}" could not be read as a UTF-8 text file.`);
+        toast.error(
+          isPdf
+            ? `"${file.name}" could not be read as a PDF file.`
+            : `"${file.name}" could not be read as a UTF-8 text file.`
+        );
       }
     }
 
@@ -394,7 +418,7 @@ const Index = () => {
               Drop files to attach them
             </p>
             <p className="text-sm text-muted-foreground">
-              Release to add up to {MAX_FILES_PER_MESSAGE} text files (max{" "}
+              Release to add up to {MAX_FILES_PER_MESSAGE} text or PDF files (max{" "}
               {formatBytes(MAX_FILE_BYTES)} each) to your next message
             </p>
           </div>
@@ -423,7 +447,7 @@ const Index = () => {
               <p className="text-lg">Welcome to TruChat</p>
               <p className="text-sm">Send a message to start the conversation</p>
               <p className="mt-1 text-xs">
-                Drag and drop a text file here to attach it to your next message
+                Drag and drop a text file or PDF here to attach it to your next message
               </p>
             </div>
           </div>
@@ -528,7 +552,7 @@ const Index = () => {
               accept={ACCEPT_ATTRIBUTE}
               className="hidden"
               onChange={handleFileInputChange}
-              aria-label="Attach text files"
+              aria-label="Attach text or PDF files"
             />
             <Button
               type="button"
@@ -588,7 +612,8 @@ const Index = () => {
             )}
           </form>
           <p className="mt-2 text-center text-xs text-muted-foreground">
-            Drag and drop text files anywhere to attach them to your next message
+            Drag and drop text or PDF files (up to {formatBytes(MAX_FILE_BYTES)} each)
+            anywhere to attach them to your next message
           </p>
         </div>
       </div>
