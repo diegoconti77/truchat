@@ -4,7 +4,8 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { marked } from "marked";
 import { Paperclip, UploadCloud, X } from "lucide-react";
-import { extractPdfText } from "@/lib/pdf-extract";
+import { extractPdfTextParts } from "@/lib/pdf-extract";
+import { pdfPartName } from "@/lib/pdf-parts";
 
 // Configure marked with tables enabled
 marked.setOptions({
@@ -33,8 +34,12 @@ interface Message {
 
 // Upload limits and supported file types: text files and PDFs whose content
 // can be added to the conversation as context for the assistant
-const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MB per file
+const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MB per text file
 const MAX_FILES_PER_MESSAGE = 5;
+// PDFs are split into parts after extraction (see lib/pdf-extract), so they
+// may be much larger than text files; this raw ceiling only guards the
+// browser from documents it cannot reasonably process
+const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB per PDF file
 const TEXT_MIME_PREFIX = "text/";
 const TEXT_MIME_TYPES = [
   "application/json",
@@ -149,6 +154,8 @@ const Index = () => {
     if (incoming.length === 0) return;
 
     const accepted: PendingAttachment[] = [];
+    // set when the last processed PDF had to be split into parts
+    let splitInfo: { name: string; count: number } | null = null;
     for (const file of incoming) {
       if (attachments.length + accepted.length >= MAX_FILES_PER_MESSAGE) {
         toast.error(
@@ -160,33 +167,71 @@ const Index = () => {
         toast.error(`"${file.name}" is empty.`);
         continue;
       }
-      if (file.size > MAX_FILE_BYTES) {
+      const isPdf = isPdfFile(file);
+      // PDFs are split into parts after extraction, so they get a larger raw
+      // ceiling; text files keep the plain size limit
+      if (file.size > (isPdf ? MAX_PDF_BYTES : MAX_FILE_BYTES)) {
         toast.error(
-          `"${file.name}" is too large. Maximum size is ${formatBytes(MAX_FILE_BYTES)}.`
+          isPdf
+            ? `"${file.name}" is too large. PDFs up to ${formatBytes(MAX_PDF_BYTES)} are supported (larger PDFs are split into parts automatically).`
+            : `"${file.name}" is too large. Maximum size is ${formatBytes(MAX_FILE_BYTES)}.`
         );
         continue;
       }
-      const isPdf = isPdfFile(file);
       if (!isPdf && !isTextFile(file)) {
         toast.error(`"${file.name}" is not a supported text or PDF file.`);
         continue;
       }
       try {
-        const content = isPdf
-          ? await extractPdfText(file)
-          : await readFileContent(file);
-        if (isPdf && !content.trim()) {
+        if (!isPdf) {
+          const content = await readFileContent(file);
+          accepted.push({
+            id: ++attachmentIdRef.current,
+            name: file.name,
+            content,
+            size: file.size,
+          });
+          continue;
+        }
+
+        // PDF: extract the text and split it into parts that fit the upload
+        // limits instead of rejecting or truncating large documents
+        const parts = await extractPdfTextParts(file);
+        if (parts.length === 0) {
           toast.error(
             `"${file.name}" has no extractable text (scanned/image-only PDFs are not supported).`
           );
           continue;
         }
-        accepted.push({
-          id: ++attachmentIdRef.current,
-          name: file.name,
-          content,
-          size: file.size,
-        });
+
+        // free attachment slots in this message
+        const slots =
+          MAX_FILES_PER_MESSAGE - attachments.length - accepted.length;
+        if (parts.length === 1) {
+          // small document: attach whole, like any other file
+          accepted.push({
+            id: ++attachmentIdRef.current,
+            name: file.name,
+            content: parts[0].text,
+            size: file.size,
+          });
+        } else {
+          const take = Math.min(parts.length, slots);
+          for (let i = 0; i < take; i++) {
+            accepted.push({
+              id: ++attachmentIdRef.current,
+              name: pdfPartName(file.name, i + 1, parts.length, parts[i]),
+              content: parts[i].text,
+              size: parts[i].text.length,
+            });
+          }
+          splitInfo = { name: file.name, count: take };
+          if (take < parts.length) {
+            toast.warning(
+              `"${file.name}" was split into ${parts.length} parts, but this message has room for ${take}. The remaining pages were not attached (max ${MAX_FILES_PER_MESSAGE} files per message).`
+            );
+          }
+        }
       } catch {
         toast.error(
           isPdf
@@ -198,11 +243,17 @@ const Index = () => {
 
     if (accepted.length > 0) {
       setAttachments((prev) => [...prev, ...accepted]);
-      toast.success(
-        accepted.length === 1
-          ? `Attached "${accepted[0].name}"`
-          : `Attached ${accepted.length} files`
-      );
+      if (splitInfo && accepted.length === splitInfo.count) {
+        toast.success(
+          `Attached "${splitInfo.name}" as ${splitInfo.count} parts`
+        );
+      } else {
+        toast.success(
+          accepted.length === 1
+            ? `Attached "${accepted[0].name}"`
+            : `Attached ${accepted.length} files`
+        );
+      }
     }
   };
 
@@ -418,8 +469,9 @@ const Index = () => {
               Drop files to attach them
             </p>
             <p className="text-sm text-muted-foreground">
-              Release to add up to {MAX_FILES_PER_MESSAGE} text or PDF files (max{" "}
-              {formatBytes(MAX_FILE_BYTES)} each) to your next message
+              Release to add up to {MAX_FILES_PER_MESSAGE} text files (max{" "}
+              {formatBytes(MAX_FILE_BYTES)} each) or PDFs — large PDFs are
+              split into parts — to your next message
             </p>
           </div>
         </div>
@@ -612,8 +664,9 @@ const Index = () => {
             )}
           </form>
           <p className="mt-2 text-center text-xs text-muted-foreground">
-            Drag and drop text or PDF files (up to {formatBytes(MAX_FILE_BYTES)} each)
-            anywhere to attach them to your next message
+            Drag and drop text files (up to {formatBytes(MAX_FILE_BYTES)} each) or
+            PDFs (large PDFs are split into parts) anywhere to attach them to your
+            next message
           </p>
         </div>
       </div>

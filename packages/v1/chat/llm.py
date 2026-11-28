@@ -25,8 +25,9 @@ def loader(file):
 # --- drag and drop file attachments ---
 
 # at most this many dropped files are used per message, and at most
-# this many characters of each file are passed to the model
-# (200k chars covers the text extracted from a full 2 MB PDF)
+# this many characters of each file are passed to the model.
+# The frontend splits large PDFs into parts of at most this size
+# (PDF_PART_CHAR_LIMIT in src/lib/pdf-parts.ts): keep the two in sync.
 MAX_FILES_PER_MESSAGE = 5
 MAX_FILE_CHARS = 200000
 
@@ -147,8 +148,9 @@ class LLM:
             "## What you can do here\n\n"
             "- Ask legal questions and discuss your cases in complete confidentiality\n"
             "- Draft, summarize, and revise documents, letters, and contracts\n"
-            "- **Attach files by drag and drop** — drop a text file or PDF "
-            "(up to 2 MB) anywhere in the chat and ask questions about its content\n"
+            "- **Attach files by drag and drop** — drop a text file (up to 2 MB) "
+            "or a PDF (large PDFs are split into parts automatically) anywhere "
+            "in the chat and ask questions about its content\n"
             "- Press **RAG** (top-left) to list the knowledge sources available to the assistant\n"
             "- Press **Reset** (top-left) to clear the conversation and come back to this page\n\n"
             "## This deployment\n\n"
