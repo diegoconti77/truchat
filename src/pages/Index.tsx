@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { marked } from "marked";
+import { Paperclip, UploadCloud, X } from "lucide-react";
 
 // Configure marked with tables enabled
 marked.setOptions({
@@ -10,18 +11,86 @@ marked.setOptions({
   breaks: true,
 });
 
+// A file attached to a chat message (uploaded by drag and drop)
+interface AttachedFile {
+  name: string;
+  content: string;
+  size: number;
+}
+
+// An attached file waiting to be sent with the next message
+interface PendingAttachment extends AttachedFile {
+  id: number;
+}
+
 interface Message {
   id: number;
   role: "user" | "assistant";
   content: string;
+  files?: AttachedFile[];
 }
+
+// Upload limits and supported file types: text-based files whose content
+// can be added to the conversation as context for the assistant
+const MAX_FILE_BYTES = 512 * 1024;
+const MAX_FILES_PER_MESSAGE = 5;
+const TEXT_MIME_PREFIX = "text/";
+const TEXT_MIME_TYPES = [
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/x-javascript",
+  "application/yaml",
+  "application/x-yaml",
+  "application/toml",
+  "application/x-sh",
+  "application/sql",
+];
+const TEXT_EXTENSIONS = [
+  ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".xml",
+  ".html", ".htm", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+  ".env", ".log", ".py", ".js", ".jsx", ".ts", ".tsx", ".css", ".scss",
+  ".sh", ".bash", ".sql", ".java", ".c", ".h", ".cpp", ".hpp", ".rb",
+  ".go", ".rs", ".php", ".r", ".tex", ".srt", ".vtt", ".svg",
+];
+const ACCEPT_ATTRIBUTE = [
+  "text/*",
+  ...TEXT_MIME_TYPES,
+  ...TEXT_EXTENSIONS,
+].join(",");
+
+const isTextFile = (file: File): boolean => {
+  if (file.type.startsWith(TEXT_MIME_PREFIX)) return true;
+  if (TEXT_MIME_TYPES.includes(file.type)) return true;
+  const lower = file.name.toLowerCase();
+  return TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext));
+};
+
+// Strict UTF-8 decoding: binary files fail instead of producing
+// garbage replacement characters
+const readFileContent = (file: File): Promise<string> =>
+  file.arrayBuffer().then(
+    (buffer) => new TextDecoder("utf-8", { fatal: true }).decode(buffer)
+  );
+
+const formatBytes = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
 
 const Index = () => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputValue, setInputValue] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  // files dropped in the chat, sent with the next message
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const dragDepthRef = useRef(0);
+  const attachmentIdRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -31,19 +100,133 @@ const Index = () => {
     scrollToBottom();
   }, [messages]);
 
+  // --- drag and drop file upload ---
+
+  const hasFileDrag = (e: React.DragEvent): boolean =>
+    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (!hasFileDrag(e)) return;
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (hasFileDrag(e)) e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (!hasFileDrag(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    if (!hasFileDrag(e)) return;
+    void addFiles(e.dataTransfer.files);
+  };
+
+  // Read dropped/selected files as UTF-8 text and queue them as attachments
+  const addFiles = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const accepted: PendingAttachment[] = [];
+    for (const file of incoming) {
+      if (attachments.length + accepted.length >= MAX_FILES_PER_MESSAGE) {
+        toast.error(
+          `You can attach at most ${MAX_FILES_PER_MESSAGE} files per message.`
+        );
+        break;
+      }
+      if (file.size === 0) {
+        toast.error(`"${file.name}" is empty.`);
+        continue;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        toast.error(
+          `"${file.name}" is too large. Maximum size is ${formatBytes(MAX_FILE_BYTES)}.`
+        );
+        continue;
+      }
+      if (!isTextFile(file)) {
+        toast.error(`"${file.name}" is not a supported text file.`);
+        continue;
+      }
+      try {
+        const content = await readFileContent(file);
+        accepted.push({
+          id: ++attachmentIdRef.current,
+          name: file.name,
+          content,
+          size: file.size,
+        });
+      } catch {
+        toast.error(`"${file.name}" could not be read as a UTF-8 text file.`);
+      }
+    }
+
+    if (accepted.length > 0) {
+      setAttachments((prev) => [...prev, ...accepted]);
+      toast.success(
+        accepted.length === 1
+          ? `Attached "${accepted[0].name}"`
+          : `Attached ${accepted.length} files`
+      );
+    }
+  };
+
+  const removeAttachment = (id: number) => {
+    setAttachments((prev) => prev.filter((file) => file.id !== id));
+  };
+
+  const handleAttachClick = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files?.length) void addFiles(e.target.files);
+    // allow selecting the same file again later
+    e.target.value = "";
+  };
+
+  // --- chat ---
+
+  // Build conversation history from existing messages. User messages
+  // that carried dropped files keep their content so the backend can
+  // rebuild the file context on every turn.
+  const buildHistory = () =>
+    messages
+      .filter((m) => m.content || m.files?.length)
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        ...(m.files?.length
+          ? { files: m.files.map((f) => ({ name: f.name, content: f.content })) }
+          : {}),
+      }));
+
   // Send a chat request (reusable for both initial load and user messages)
   const sendChatRequest = async (
     userInput: string,
-    history: { role: string; content: string }[],
-    addUserMessage: boolean = true
+    history: { role: string; content: string; files?: { name: string; content: string }[] }[],
+    addUserMessage: boolean = true,
+    files: AttachedFile[] = []
   ) => {
     if (isLoading) return;
 
-    if (addUserMessage && userInput) {
+    if (addUserMessage && (userInput || files.length > 0)) {
       const userMessage: Message = {
         id: Date.now(),
         role: "user",
         content: userInput,
+        ...(files.length > 0 ? { files } : {}),
       };
       setMessages((prev) => [...prev, userMessage]);
     }
@@ -69,7 +252,8 @@ const Index = () => {
         },
         body: JSON.stringify({
           input: userInput,
-          messages: history
+          messages: history,
+          files: files.map((f) => ({ name: f.name, content: f.content, size: f.size })),
         }),
         signal: abortControllerRef.current.signal,
       });
@@ -135,8 +319,8 @@ const Index = () => {
         toast.error(
           error instanceof Error ? error.message : "Failed to send message"
         );
-        // Remove empty assistant message on error
-        setMessages((prev) => prev.filter((m) => m.content !== ""));
+        // Remove the empty assistant placeholder on error
+        setMessages((prev) => prev.filter((m) => m.id !== assistantId));
       }
     } finally {
       setIsLoading(false);
@@ -151,18 +335,18 @@ const Index = () => {
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputValue.trim() || isLoading) return;
+    if (isLoading) return;
+    if (!inputValue.trim() && attachments.length === 0) return;
 
     const userInput = inputValue.trim();
+    const files = attachments.map(({ name, content, size }) => ({ name, content, size }));
 
     // Build conversation history from existing messages (before adding current user message)
-    const history = messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+    const history = buildHistory();
 
     setInputValue("");
-    await sendChatRequest(userInput, history, true);
+    setAttachments([]);
+    await sendChatRequest(userInput, history, true, files);
   };
 
   const handleStopGeneration = () => {
@@ -179,6 +363,7 @@ const Index = () => {
       abortControllerRef.current = null;
     }
     setMessages([]);
+    setAttachments([]);
     setIsLoading(false);
     // Send initial request with empty input
     setTimeout(() => sendChatRequest("", [], false), 0);
@@ -187,16 +372,35 @@ const Index = () => {
   const handleRAG = async () => {
     if (isLoading) return;
     // Build conversation history from existing messages
-    const history = messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+    const history = buildHistory();
     // Send "@" message without showing it in the UI (addUserMessage = false)
     await sendChatRequest("@", history, false);
   };
 
   return (
-    <div className="flex h-screen flex-col bg-background">
+    <div
+      className="relative flex h-screen flex-col bg-background"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Drag and drop overlay */}
+      {isDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-8">
+          <div className="flex w-full max-w-xl flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-primary bg-background p-10 text-center shadow-lg">
+            <UploadCloud className="h-10 w-10 text-primary" />
+            <p className="text-lg font-semibold text-foreground">
+              Drop files to attach them
+            </p>
+            <p className="text-sm text-muted-foreground">
+              Release to add up to {MAX_FILES_PER_MESSAGE} text files (max{" "}
+              {formatBytes(MAX_FILE_BYTES)} each) to your next message
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <header className="flex items-center border-b px-4 py-3">
         <div className="flex items-center gap-2">
@@ -218,6 +422,9 @@ const Index = () => {
             <div className="text-center text-muted-foreground">
               <p className="text-lg">Welcome to TruChat</p>
               <p className="text-sm">Send a message to start the conversation</p>
+              <p className="mt-1 text-xs">
+                Drag and drop a text file here to attach it to your next message
+              </p>
             </div>
           </div>
         ) : (
@@ -236,14 +443,28 @@ const Index = () => {
                       : "bg-muted text-foreground"
                   }`}
                 >
+                  {message.role === "user" && message.files && message.files.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-1">
+                      {message.files.map((file, index) => (
+                        <span
+                          key={`${file.name}-${index}`}
+                          className="flex items-center gap-1 rounded bg-primary-foreground/15 px-2 py-0.5 text-xs"
+                          title={`${file.name} (${formatBytes(file.size)})`}
+                        >
+                          <Paperclip className="h-3 w-3 shrink-0" />
+                          <span className="max-w-[150px] truncate">{file.name}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {message.role === "assistant" ? (
                     <div
                       className="prose prose-sm dark:prose-invert max-w-none"
                       dangerouslySetInnerHTML={{ __html: marked.parse(message.content) as string }}
                     />
-                  ) : (
+                  ) : message.content ? (
                     <p className="whitespace-pre-wrap">{message.content}</p>
-                  )}
+                  ) : null}
                 </div>
               </div>
             ))}
@@ -266,12 +487,65 @@ const Index = () => {
       {/* Input Area */}
       <div className="border-t p-4">
         <div className="mx-auto max-w-3xl">
+          {/* Pending attachments (dropped files) */}
+          {attachments.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {attachments.map((file) => (
+                <div
+                  key={file.id}
+                  className="flex items-center gap-2 rounded-md border bg-muted px-3 py-1.5 text-sm"
+                >
+                  <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <span className="max-w-[180px] truncate" title={file.name}>
+                    {file.name}
+                  </span>
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {formatBytes(file.size)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(file.id)}
+                    className="shrink-0 rounded-sm text-muted-foreground transition-colors hover:text-foreground"
+                    aria-label={`Remove ${file.name}`}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <form
             onSubmit={handleSendMessage}
             className="flex gap-2"
           >
+            {/* Hidden file input used by the paperclip button */}
+            <input
+              ref={fileInputRef}
+              id="chat-file-input"
+              name="chat-file-input"
+              type="file"
+              multiple
+              accept={ACCEPT_ATTRIBUTE}
+              className="hidden"
+              onChange={handleFileInputChange}
+              aria-label="Attach text files"
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              onClick={handleAttachClick}
+              disabled={isLoading || attachments.length >= MAX_FILES_PER_MESSAGE}
+              aria-label="Attach files"
+              title="Attach files"
+            >
+              <Paperclip className="h-4 w-4" />
+            </Button>
             <Input
               type="text"
+              id="chat-message-input"
+              name="chat-message-input"
+              aria-label="Message"
               placeholder="Type your message..."
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
@@ -295,7 +569,7 @@ const Index = () => {
                 </svg>
               </Button>
             ) : (
-              <Button type="submit" disabled={!inputValue.trim()}>
+              <Button type="submit" disabled={!inputValue.trim() && attachments.length === 0}>
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
                   width="16"
@@ -313,6 +587,9 @@ const Index = () => {
               </Button>
             )}
           </form>
+          <p className="mt-2 text-center text-xs text-muted-foreground">
+            Drag and drop text files anywhere to attach them to your next message
+          </p>
         </div>
       </div>
     </div>

@@ -21,6 +21,75 @@ def loader(file):
     print(f"loaded #{len(res)} instructions from {file}")
     return res
 
+
+# --- drag and drop file attachments ---
+
+# at most this many dropped files are used per message, and at most
+# this many characters of each file are passed to the model
+MAX_FILES_PER_MESSAGE = 5
+MAX_FILE_CHARS = 20000
+
+
+def normalize_files(files):
+    """Validate the list of dropped files coming from the chat UI.
+
+    Accepts a list of {"name": ..., "content": ...} dicts, or the same
+    structure encoded as a JSON string. Returns a clean list of
+    {"name": str, "content": str} dicts, capped to MAX_FILES_PER_MESSAGE.
+    """
+    if isinstance(files, str):
+        try:
+            files = json.loads(files)
+        except Exception:
+            return []
+    if not isinstance(files, list):
+        return []
+    result = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        content = item.get("content")
+        if not name and not content:
+            # entry without name or content: nothing usable to attach
+            continue
+        result.append({
+            "name": str(name) if name else "file",
+            "content": str(content) if content else "",
+        })
+    return result[:MAX_FILES_PER_MESSAGE]
+
+
+def file_context(files):
+    """Describe the dropped files as a markdown block usable by the model."""
+    if not files:
+        return ""
+    blocks = []
+    for f in files:
+        name = f["name"]
+        content = f["content"]
+        if len(content) > MAX_FILE_CHARS:
+            content = content[:MAX_FILE_CHARS] + "\n... [file truncated]"
+        blocks.append(f"### File `{name}`\n\n```\n{content}\n```")
+    header = (
+        f"The user attached {len(files)} file(s) to this message, "
+        "uploaded by drag and drop. Use their content as context to answer."
+    )
+    return f"{header}\n\n" + "\n\n".join(blocks)
+
+
+def with_files(content, files):
+    """Combine a chat message with the content of its dropped files."""
+    context = file_context(files)
+    if not context:
+        return content
+    question = (content or "").strip()
+    if question:
+        return f"{context}\n\n---\n\n{question}"
+    # message with only dropped files and no typed text
+    return f"{context}\n\nPlease review the attached file(s)."
+
+
 class LLM:
     def __init__(self, args):
         # params
@@ -35,16 +104,65 @@ class LLM:
         print(self.model)
         print(self.instruct)
 
-        self.messages = self.instruct
+        # copy (never alias) the instructions: messages grows per request
+        self.messages = list(self.instruct)
         self.context = []
         if "messages" in args:
-            self.context = args.get("messages", [])
+            # user messages may carry dropped files: embed their content so
+            # the model can use it across the whole conversation
+            for msg in args.get("messages", []) or []:
+                if isinstance(msg, dict) and msg.get("files"):
+                    self.context.append({
+                        "role": msg.get("role") or "user",
+                        "content": with_files(
+                            str(msg.get("content") or ""),
+                            normalize_files(msg.get("files")),
+                        ),
+                    })
+                else:
+                    self.context.append(msg)
             self.messages += self.context
 
     def welcome(self, args):
-        text = f"Welcome to TruGPT\nHost:{self.base_url}\nModel:{self.model}\n"
-        text += f"RAG has #{len(self.instruct)} instructions.\n"
-        return self.text(args, text)
+        # home page: welcome page describing this system, designed for
+        # small law firms that cannot use external cloud providers
+        text = (
+            "# ⚖️ Welcome to your firm's private AI\n\n"
+            "This system is a private AI assistant designed for "
+            "**small law firms that cannot use external cloud providers**.\n\n"
+            "## Why this system exists\n\n"
+            "A small law practice handles privileged material every day: client files, "
+            "case strategies, contracts, and correspondence protected by professional "
+            "secrecy, attorney-client privilege, and data-protection rules such as the "
+            "GDPR. Client mandates, bar rules, or professional duty often make it "
+            "impossible to entrust that material to an external cloud provider.\n\n"
+            "That is the gap this system fills: a complete, self-hosted AI assistant "
+            "that runs entirely on the firm's own infrastructure.\n\n"
+            "## How your data stays private\n\n"
+            "- **No external cloud providers** — nothing is sent to third-party services\n"
+            "- **Private AI endpoint** — the language model is served from the firm's own endpoint\n"
+            "- **Everything stays in-house** — conversations and documents never leave your systems\n"
+            "- **On-premises knowledge (RAG)** — the indexed material lives only on your infrastructure\n\n"
+            "## What you can do here\n\n"
+            "- Ask legal questions and discuss your cases in complete confidentiality\n"
+            "- Draft, summarize, and revise documents, letters, and contracts\n"
+            "- **Attach files by drag and drop** — drop a text file anywhere in the chat "
+            "and ask questions about its content\n"
+            "- Press **RAG** (top-left) to list the knowledge sources available to the assistant\n"
+            "- Press **Reset** (top-left) to clear the conversation and come back to this page\n\n"
+            "## This deployment\n\n"
+            "| Setting | Value |\n"
+            "| --- | --- |\n"
+            "| Built for | Small law firms |\n"
+            "| Deployment | On-premises, private infrastructure |\n"
+            f"| AI host | {self.base_url} |\n"
+            f"| Model | {self.model} |\n"
+            f"| Indexed RAG instructions | {len(self.instruct)} |\n\n"
+            "Everything you write below stays on this system. "
+            "Ask your first question whenever you are ready.\n"
+        )
+        # the welcome page is static: stream it line by line so it loads fast
+        return self.stream(args, text.splitlines(keepends=True))
 
     def message(self, role, content):
         self.messages.append({"role": role, "content":content})
@@ -67,13 +185,22 @@ class LLM:
         except Exception as e:
             print(e)
             print("interrupted")
+            # surface the failure to the client and the caller instead of
+            # returning a silent empty output
+            message = f"\n[stream error: {e}]"
+            out += message
+            if sock is not None:
+                try:
+                    sock.sendall(json.dumps(message).encode("utf-8"))
+                except Exception:
+                    pass
         if sock is not None:
             sock.close()
         return out
 
     def _ask(self, inp):
         self.messages.append({"role": "user", "content": inp})
-        print("context: {len(self.context)}\ninstruct: {len(self.instruct)}\nnmessages: {len(self.messages)}")
+        print(f"context: {len(self.context)}\ninstruct: {len(self.instruct)}\nnmessages: {len(self.messages)}")
         stream = self.ai.chat.completions.create(
             model=self.model,
             messages=self.messages,
@@ -85,9 +212,24 @@ class LLM:
                 content = chunk.choices[0].delta.content
                 yield content
 
-    def ask(self, args, inp):
-        st = self._ask(inp)
-        return self.stream(args, st)
+    def ask(self, args, inp, files=None):
+        # embed the content of the dropped files in the user message
+        st = self._ask(with_files(inp, normalize_files(files)))
+        return self.stream(args, self._guarded(st))
+
+    def _guarded(self, gen):
+        """Yield the AI stream; on failure yield an actionable message
+        naming the configured endpoint and model instead of failing silently."""
+        try:
+            for item in gen:
+                yield item
+        except Exception as e:
+            print(e)
+            yield (
+                f"\n[AI request failed: {e}\n"
+                f"Endpoint: {self.base_url} — model: {self.model}\n"
+                "Check AI_BASE_URL / AI_CHAT_MODEL in the Trustant configuration.]\n"
+            )
 
     def _text(self, lines):
         for line in lines.splitlines():
